@@ -1,6 +1,7 @@
 ; SPDX-License-Identifier: MIT
-; User-mode register proxy for the Realtek RTL8852CE. Matches only the generic
-; device ID, which ranks below the vendor's, so adding it takes over nothing.
+; User-mode register proxy for the Realtek PCIe Wi-Fi parts (RTL8852CE,
+; RTL8922AE). Matches only the generic device ID, which ranks below the
+; vendor's, so adding it takes over nothing.
 
 [Version]
 Signature   = "$Windows NT$"
@@ -23,6 +24,7 @@ HKR,,Icon,,"-5"
 
 [Models.NTamd64.10.0...19041]
 %DeviceDesc% = RegProxy, PCI\VEN_10EC&DEV_C852
+%DeviceDesc% = RegProxy, PCI\VEN_10EC&DEV_8922
 
 [SourceDisksNames]
 1 = %DiskName%
@@ -67,5 +69,5 @@ ServiceBinary      = %13%\winawdl_regproxy.dll
 [Strings]
 Provider   = "winawdl project"
 ClassName  = "winawdl user-space radios"
-DeviceDesc = "RTL8852CE user-space register proxy (winawdl)"
+DeviceDesc = "Realtek Wi-Fi register proxy (winawdl)"
 DiskName   = "winawdl register proxy"
