@@ -296,6 +296,94 @@ void note_station(std::span<const uint8_t> frame, Session &session) {
     session.station_heard_us = micros(RateLadder::Clock::now());
 }
 
+/* nekodrop (#32): the phone's 5 GHz AWDL channel, 44 or 149 (0 if neither),
+ * from the channel sequence (TLV 18) of an AWDL action frame. The same rule
+ * as nekodrop's iwxradio/src/awdl_policy.h peer_channel(): slots 6, 7, 14
+ * and 15 are the phone's own Wi-Fi, and 44 wins over 149. The receive
+ * thread notes a change, the pipe thread logs it for the service. */
+namespace nekodrop {
+std::atomic<unsigned> peer_channel_news{0};
+unsigned peer_channel_told = 0; /* receive thread only */
+/* The radio's logger for the receive thread's diagnostics, set by main(). */
+Logger_t diag_logger;
+/* The last sequence seen, for the log (2.1.0 never moved off 6 and its log
+ * could not say why, #32): 16 channel numbers packed in two words. */
+std::atomic<uint64_t> seq_lo{0}, seq_hi{0};
+std::atomic<bool> seq_news{false};
+uint64_t seq_told_lo = 0, seq_told_hi = 0; /* receive thread only */
+unsigned seq_logged = 0; /* pipe thread only */
+
+unsigned peer_channel(std::span<const uint8_t> f) {
+  if (f.size() < 40 || f[0] != 0xd0 || f[24] != 0x7f || f[25] != 0x00 ||
+      f[26] != 0x17 || f[27] != 0xf2 || f[28] != 0x08)
+    return 0;
+  uint8_t seq[16] = {};
+  bool found = false;
+  for (size_t i = 40; i + 3 <= f.size();) {
+    const size_t value = size_t(f[i + 1]) | size_t(f[i + 2]) << 8;
+    if (i + 3 + value > f.size()) return 0;
+    if (f[i] == 18) {
+      if (value < 6 + 32) return 0;
+      for (size_t n = 0; n < 16; ++n) seq[n] = f[i + 3 + 6 + 2 * n];
+      found = true;
+      break;
+    }
+    i += 3 + value;
+  }
+  if (!found) return 0;
+  uint64_t lo = 0, hi = 0;
+  for (size_t n = 0; n < 8; ++n) {
+    lo |= uint64_t(seq[n]) << (8 * n);
+    hi |= uint64_t(seq[n + 8]) << (8 * n);
+  }
+  if (lo != seq_told_lo || hi != seq_told_hi) {
+    seq_told_lo = lo;
+    seq_told_hi = hi;
+    seq_lo = lo;
+    seq_hi = hi;
+    seq_news = true;
+  }
+  const auto names = [&seq](unsigned ch, bool wifi_too) {
+    const auto at = [&seq](size_t n) { return unsigned(seq[n]); };
+    if (!wifi_too && (at(6) == ch || at(7) == ch || at(14) == ch || at(15) == ch))
+      return false;
+    for (size_t n = 0; n < 16; ++n)
+      if ((n & 7) < 6 && at(n) == ch) return true;
+    return false;
+  };
+  const bool names149 = names(149, false);
+  if (names(44, !names149)) return 44;
+  return names149 ? 149u : 0u;
+}
+} // namespace nekodrop
+
+/* Diagnostic helper for forward_received: logs an AWDL action frame's
+ * addresses and the BSSID-filter verdict.  Uses the radio's own logger,
+ * published by main() so the receive thread writes to the same sink. */
+static void logger_diag_action(std::span<const uint8_t> frame, bool drop,
+                               const Session &session) {
+  const Logger_t diag_logger = nekodrop::diag_logger;
+  if (!diag_logger) return;
+  const auto mac = [&](size_t off) {
+    char buf[18];
+    std::snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                  frame[off], frame[off + 1], frame[off + 2],
+                  frame[off + 3], frame[off + 4], frame[off + 5]);
+    return std::string(buf);
+  };
+  std::string filt = "unset";
+  if (session.bssid_filter.is_set()) {
+    const Mac b = session.bssid_filter.get();
+    char buf[18];
+    std::snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                  b[0], b[1], b[2], b[3], b[4], b[5]);
+    filt = buf;
+  }
+  diag_logger->warn("radio: diag awdl action a1={} a2={} a3={} filter={} drop={}",
+                    mac(kReceiverOffset), mac(kSenderOffset),
+                    mac(kBssidOffset), filt, drop);
+}
+
 void forward_received(const Packet &packet, PipeServer &pipe, Session &session,
                       FrameCapture *capture, std::vector<uint8_t> &message) {
   const std::span<const uint8_t> frame{packet.Data.data(), packet.Data.size()};
@@ -309,8 +397,30 @@ void forward_received(const Packet &packet, PipeServer &pipe, Session &session,
                               .fcs_at_end = packet.RxAtrib.fcs_present,
                               .bad_fcs = packet.RxAtrib.crc_err});
   if (packet.RxAtrib.crc_err) return;
+  const auto body = (packet.RxAtrib.fcs_present && frame.size() >= 44) ? frame.first(frame.size() - 4) : frame;
+  if (const unsigned ch = nekodrop::peer_channel(body);
+      ch && ch != nekodrop::peer_channel_told) { /* nekodrop (#32) */
+    nekodrop::peer_channel_told = ch;
+    nekodrop::peer_channel_news = ch;
+  }
   note_station(frame, session);
   if (frame.size() < kMacHeaderBytes) return;
+  /* Diagnostic (8922 bring-up): every AWDL action frame that reaches the
+   * client-facing path, with the three addresses and whether the BSSID filter
+   * would drop it.  Rate-limited to one line a second. */
+  if (frame.size() >= 28 && (frame[0] & 0xfc) == 0xd0 && frame[24] == 0x7f &&
+      frame[25] == 0x00 && frame[26] == 0x17 && frame[27] == 0xf2) {
+    static std::atomic<uint64_t> last_ns{0};
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    const uint64_t ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+    uint64_t prev = last_ns.load();
+    if (ns - prev > 1000000000ull && last_ns.compare_exchange_strong(prev, ns)) {
+      const bool drop = session.bssid_filter.is_set() &&
+          !session.bssid_filter.equals(frame.data() + kBssidOffset);
+      logger_diag_action(frame, drop, session);
+    }
+  }
   if (session.own.is_set()) {
     const Mac own = session.own.get();
     if (const auto request = block_ack::parse_request(frame, own))
@@ -506,6 +616,7 @@ private:
  * addresses that takes are known. */
 void adopt_identity(IRadio &radio, const Session &session, Logger_t logger) {
   if (!session.own.is_set() || !session.bssid_filter.is_set()) return;
+  logger->warn("radio: adopt_identity own-set bssid-set");
   if (!radio.SetStationIdentity({session.own.get()},
                                 {session.bssid_filter.get()}))
     logger->warn("radio: the card will not acknowledge frames for the client; "
@@ -666,6 +777,17 @@ bool serve_client(PipeServer &pipe, IRadio &radio, devourer::PcieTransport &bus,
     if (stopping() || !pipe.read_exact(&header, sizeof(header))) break;
     messages++;
     untold++;
+    /* Must be warn: winawdl_radio raises logger level to Warn during serve_client (#32). */
+    if (const unsigned ch = nekodrop::peer_channel_news.exchange(0)) /* nekodrop (#32) */
+      logger->warn("radio: event: peer-channel {}", ch);
+    if (nekodrop::seq_news.exchange(false) && nekodrop::seq_logged < 20) { /* nekodrop (#32) */
+      nekodrop::seq_logged++;
+      const uint64_t lo = nekodrop::seq_lo, hi = nekodrop::seq_hi;
+      std::string seq;
+      for (unsigned n = 0; n < 16; ++n)
+        seq += (n ? " " : "") + std::to_string(unsigned(((n < 8 ? lo : hi) >> (8 * (n & 7))) & 0xff));
+      logger->warn("radio: peer sequence {}", seq);
+    }
     if (header.length > RADIO_LINK_MAX_PAYLOAD) {
       logger->error("radio: client sent an oversized message ({} bytes)",
                     header.length);
@@ -673,6 +795,13 @@ bool serve_client(PipeServer &pipe, IRadio &radio, devourer::PcieTransport &bus,
     }
     payload.resize(header.length);
     if (header.length && !pipe.read_exact(payload.data(), header.length)) break;
+
+    static unsigned msg_logged = 0;
+    if (header.type != RADIO_LINK_TX && msg_logged < 30) {
+      msg_logged++;
+      logger->warn("radio: client msg type={} len={}", header.type,
+                   header.length);
+    }
 
     const bool is_address = payload.size() == sizeof(Mac);
     if (header.type == RADIO_LINK_TX) {
@@ -757,6 +886,9 @@ struct Options {
   std::string data_rate = "auto";
   bool aggregate = true;
   bool quick_submit = true;
+  /* Follow the AWDL social sequence 6/44/149 instead of sitting on one channel:
+   * a fixed channel misses an iPhone whose AWDL slots are mostly elsewhere. */
+  bool hop = false;
 };
 
 /* The rate `spec` names, or nothing if it names none or asks for a wider
@@ -801,6 +933,8 @@ std::optional<Options> parse_options(int argc, char **argv) {
       options.aggregate = false;
     else if (argument == "--no-quick-submit")
       options.quick_submit = false;
+    else if (argument == "--hop")
+      options.hop = true;
     else if (argument == "--capture" && i + 1 < argc)
       options.capture_path = argv[++i];
     else if (argument == "--width" && i + 1 < argc)
@@ -833,13 +967,14 @@ int main(int argc, char **argv) {
                  "usage: %s <channel> [--width 20|40|80] [--capture file.pcap] "
                  "[--no-block-ack] [--retries 0..62] "
                  "[--data-rate auto|client|MCS7/20] [--no-aggregate] "
-                 "[--no-quick-submit]\n",
+                 "[--no-quick-submit] [--hop]\n",
                  argv[0]);
     return 2;
   }
   const uint8_t channel = options->channel;
 
   auto logger = std::make_shared<Logger>();
+  nekodrop::diag_logger = logger;
   std::unique_ptr<FrameCapture> capture;
   if (!options->capture_path.empty()) {
     capture = std::make_unique<FrameCapture>(options->capture_path);
@@ -893,6 +1028,31 @@ int main(int argc, char **argv) {
     });
   });
 
+  std::atomic<bool> hop_stop{false};
+  std::thread hopper;
+  if (options->hop) {
+    hopper = std::thread([&] {
+      /* The AWDL social channel sequence. 6 is the 2.4 GHz meeting channel,
+       * 44/149 the 5 GHz slots a Mac or iPhone spends most of its time on. */
+      constexpr std::array<uint8_t, 6> channels{6, 44, 149, 149, 44, 6};
+      size_t next = 0;
+      while (!hop_stop.load() && !stopping()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        if (hop_stop.load() || stopping()) break;
+        const uint8_t hop_channel = channels[next++ % channels.size()];
+        try {
+          radio->SetMonitorChannel(SelectedChannel{
+              .Channel = hop_channel,
+              .ChannelOffset = 0,
+              .ChannelWidth = CHANNEL_WIDTH_20,
+              .Band = 0});
+        } catch (const std::exception &error) {
+          logger->warn("radio: hop to {} failed: {}", hop_channel, error.what());
+        }
+      }
+    });
+  }
+
   logger->info("radio: ready on channel {}, waiting for a client", channel);
   /* devourer logs a firmware TX report every 100 ms at info level, which
    * would bury the client's own output while a session runs. */
@@ -908,6 +1068,8 @@ int main(int argc, char **argv) {
   logger->set_level(Logger::Level::Info);
 
   g_devourer_should_stop = true;
+  hop_stop = true;
+  if (hopper.joinable()) hopper.join();
   radio->StopRxLoop();
   receiver.join();
   radio->Stop();
