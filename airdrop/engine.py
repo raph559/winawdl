@@ -46,6 +46,11 @@ ASK_LONGEST_SECONDS = 300
 # An accepted sender that uploads nothing is given up on after this.
 UPLOAD_DUE_SECONDS = 30
 BIND_RETRY_SECONDS = 5
+# How often the advertisement is rotated while looking.  iOS's sharingd stops
+# looking at a peer whose advertisement never changes, so it has to be renewed;
+# renewing it must not depend on whether this PC can name a receiver, because
+# the two directions are independent.
+BEACON_ROTATE_SECONDS = 60
 LOOPBACK = ('::1', 0)
 
 
@@ -304,6 +309,7 @@ class Looking:
         self._scope = None
         self._stop = threading.Event()
         self._shy_said = 0
+        self._last_rotation = time.monotonic()
 
     def peer(self, key):
         with self._lock:
@@ -364,12 +370,35 @@ class Looking:
         try:
             with sender.Beacon() as beacon:
                 self.events.say('looking', on=True, beacon=beacon.on, why=beacon.said)
+                self._last_rotation = time.monotonic()
                 while not stop.is_set():
                     browser.poll()
                     self._reconcile(browser.instances.devices(PEER_SILENCE_SECONDS),
                                     scope, stop)
+                    self._rotate_advertisement(beacon, stop)
         finally:
             browser.close()
+
+    def _rotate_advertisement(self, beacon, stop):
+        """Renew the advertisement so a device keeps looking at this PC.
+
+        iOS's sharingd stops looking at a peer whose advertisement never changes,
+        and the peer then drops out of the AirDrop sheet until a fresh
+        advertising edge appears.  Renewing on a timer prevents that.
+
+        It must not depend on whether this PC can name a receiver: the two
+        directions are independent, and standing down as soon as one answered
+        made the phone lose the PC within a couple of minutes.  Only a transfer
+        holds it back, because the silent gap would cut into it.
+        """
+        now = time.monotonic()
+        with self._lock:
+            if now - self._last_rotation < BEACON_ROTATE_SECONDS:
+                return
+            self._last_rotation = now
+        if stop.is_set() or not beacon.restart():
+            return
+        logging.info('advertised again to keep a device looking')
 
     def _reconcile(self, located, scope, stop):
         now = time.monotonic()

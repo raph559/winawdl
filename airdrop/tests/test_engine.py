@@ -367,5 +367,47 @@ class PiecesTest(unittest.TestCase):
         self.assertEqual(stored['live'], [['IMG_1.jpg', 'IMG_1.MOV']])
 
 
+class BeaconTest(unittest.TestCase):
+    """Advertise again for a device that has stopped looking."""
+
+    def looking(self):
+        class Stop:
+            def is_set(self):
+                return False
+
+        class Beacon:
+            def __init__(self):
+                self.restarts = 0
+
+            def restart(self):
+                self.restarts += 1
+                return True
+
+        return engine.Looking(Heard(), None, None), Beacon(), Stop()
+
+    def test_an_unanswered_advertisement_is_repeated_after_the_pause(self):
+        looking, beacon, stop = self.looking()
+        looking._rotate_advertisement(beacon, stop)
+        self.assertEqual(beacon.restarts, 0, 'not before the pause has passed')
+        looking._last_rotation -= engine.BEACON_ROTATE_SECONDS
+        looking._rotate_advertisement(beacon, stop)
+        self.assertEqual(beacon.restarts, 1)
+        looking._rotate_advertisement(beacon, stop)
+        self.assertEqual(beacon.restarts, 1, 'the pause starts over')
+
+    def test_a_receiver_that_answered_does_not_stop_the_rotation(self):
+        # A name here means this PC can see that receiver, which says nothing
+        # about whether the receiver can see this PC; stopping the rotation on it
+        # made the device lose the PC within minutes.
+        looking, beacon, stop = self.looking()
+        peer = engine.Peer('fe80::1', 8770)
+        peer.name = 'Phone'
+        looking._peers['fe80::1'] = peer
+        looking._last_rotation -= engine.BEACON_ROTATE_SECONDS
+        looking._rotate_advertisement(beacon, stop)
+        self.assertEqual(beacon.restarts, 1)
+
+
+
 if __name__ == '__main__':
     unittest.main()
