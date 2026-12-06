@@ -208,7 +208,16 @@ def _read_chunked(rfile, writer, deadline):
         line = rfile.readline(MAX_CHUNK_LINE_BYTES + 1)
         deadline.between_chunks = False
         deadline.note(len(line))
-        if not line or len(line) > MAX_CHUNK_LINE_BYTES or not line.endswith(b'\n'):
+        if not line:
+            # A phone that has sent its whole body may close the connection
+            # instead of sending the closing zero chunk; the bytes received are
+            # then complete, and refusing them shows up as a refused transfer.
+            if writer.total:
+                logging.info('chunked body ended without its closing chunk after '
+                             '%d bytes', writer.total)
+                return
+            raise RequestBodyError('invalid or overlong chunk-size line')
+        if len(line) > MAX_CHUNK_LINE_BYTES or not line.endswith(b'\n'):
             raise RequestBodyError('invalid or overlong chunk-size line')
         token = line.split(b';', 1)[0].strip()
         try:
@@ -223,9 +232,11 @@ def _read_chunked(rfile, writer, deadline):
                 deadline.awaiting = 'the line that ends the body'
                 line = rfile.readline(MAX_CHUNK_LINE_BYTES + 1)
                 deadline.note(len(line))
+                if not line:
+                    # Closed right after the closing chunk: nothing left to skip.
+                    return
                 trailers += len(line)
-                if (not line or len(line) > MAX_CHUNK_LINE_BYTES
-                        or trailers > MAX_TRAILER_BYTES):
+                if len(line) > MAX_CHUNK_LINE_BYTES or trailers > MAX_TRAILER_BYTES:
                     raise RequestBodyError('invalid or overlong chunk trailers')
                 if line in (b'\r\n', b'\n'):
                     return
@@ -234,9 +245,15 @@ def _read_chunked(rfile, writer, deadline):
                 f'request body exceeds {writer.limit}-byte limit')
         _copy_exact(rfile, writer, size, 'truncated chunk data', deadline)
         deadline.awaiting = 'the line break after a chunk'
-        ending = rfile.read(2)
+        # One byte at a time: a sender that ends a chunk with a lone LF must not
+        # leave this waiting for a second byte until the idle timeout.
+        ending = rfile.read(1)
         deadline.note(len(ending))
-        if ending != b'\r\n':
+        if ending == b'\r':
+            more = rfile.read(1)
+            deadline.note(len(more))
+            ending += more
+        if ending not in (b'\r\n', b'\n'):
             raise RequestBodyError('chunk data missing CRLF')
         deadline.chunks += 1
 
