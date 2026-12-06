@@ -50,6 +50,16 @@ DEFAULT_UNIFORM_TYPE = 'public.data'
 BEACON_SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                              'scripts', 'airdrop-beacon.ps1')
 BEACON_READY = 'advertising'
+# How long the advertisement stays down when it is renewed.  iOS needs the
+# off-then-on edge, but the PC cannot be found while it is dark, so the gap is
+# short: with a long one the device removes the PC and adds it again, which
+# looks like the PC flickering in its list.
+BEACON_GAP_MS = 1000
+# The silent gap between one advertisement and the next. An Apple device that
+# has already woken for one advertisement stops looking at it; a new one makes
+# it look again. Keep it short: the PC cannot be found while the advertisement
+# is down, and a long gap makes it flicker in a device's list.
+BEACON_RESTART_GAP_SECONDS = 1.0
 
 
 class Unreachable(Exception):
@@ -109,6 +119,13 @@ class Beacon:
         self.said = ''  # why it is off
 
     def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stop()
+
+    def start(self):
         shell = os.path.join(os.environ.get('SYSTEMROOT', r'C:\Windows'), 'System32',
                              'WindowsPowerShell', 'v1.0', 'powershell.exe')
         try:
@@ -118,7 +135,7 @@ class Beacon:
                 [shell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
                  '-File', self.script],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True)
+                stderr=subprocess.STDOUT, text=True, env=self._environment())
             said = self.process.stdout.readline().strip()
         except OSError as error:
             said = str(error)
@@ -129,12 +146,31 @@ class Beacon:
         else:
             logging.warning('no Bluetooth beacon (%s): a receiver shows up only while '
                             'its own share sheet is open', said or 'no answer')
-        return self
 
-    def __exit__(self, *_):
-        if self.process:
-            self.process.terminate()
-            self.process.wait()
+    def _environment(self):
+        env = os.environ.copy()
+        env['NEKODROP_BEACON_GAP_MS'] = str(BEACON_GAP_MS)
+        return env
+
+    def stop(self):
+        process, self.process = self.process, None
+        self.on = False
+        if process:
+            process.terminate()
+            process.wait()
+
+    def restart(self):
+        """Advertise again after a silent gap, for a fresh edge.
+
+        A device that has already woken for this advertisement treats it as
+        stale and stops looking, and an advertisement that never changes gives
+        it nothing new to react to.  Stopping and starting produces the same
+        off-then-on an Apple device makes when it restarts.  False when the
+        advertisement did not come back."""
+        self.stop()
+        time.sleep(BEACON_RESTART_GAP_SECONDS)
+        self.start()
+        return self.on
 
 
 class Watch:
