@@ -6,6 +6,7 @@
 $ErrorActionPreference = 'Stop'
 $AppleCompanyId = 0x004C
 $StartWaitSeconds = 5
+$RetrySeconds = 5
 
 function Say($line) {
   [Console]::Out.WriteLine($line)
@@ -44,21 +45,29 @@ public static class AirDropBeacon {
   $data = New-Object "$namespace.BluetoothLEManufacturerData"
   $data.CompanyId = $AppleCompanyId
   $data.Data = [Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($payload)
-  $publisher = New-Object "$namespace.BluetoothLEAdvertisementPublisher"
-  [AirDropBeacon]::Add($publisher, $data)
-  if ($args -contains '-DryRun') { Say "would advertise $($payload.Length) bytes"; return }
-  $publisher.Start()
-
-  $deadline = (Get-Date).AddSeconds($StartWaitSeconds)
-  while ("$($publisher.Status)" -notin 'Started', 'Aborted' -and (Get-Date) -lt $deadline) {
-    Start-Sleep -Milliseconds 100
+  # Windows aborts the publisher if Bluetooth is off, even if it is turned
+  # back on a moment later. Keep the helper alive and report changes only.
+  $last = ''
+  while ($true) {
+    $publisher = New-Object "$namespace.BluetoothLEAdvertisementPublisher"
+    [AirDropBeacon]::Add($publisher, $data)
+    if ($args -contains '-DryRun') { Say "would advertise $($payload.Length) bytes"; return }
+    $publisher.Start()
+    $deadline = (Get-Date).AddSeconds($StartWaitSeconds)
+    while ("$($publisher.Status)" -notin 'Started', 'Aborted' -and (Get-Date) -lt $deadline) {
+      Start-Sleep -Milliseconds 100
+    }
+    if ("$($publisher.Status)" -eq 'Started') {
+      Say 'advertising'
+      $last = 'advertising'
+      while ("$($publisher.Status)" -eq 'Started') { Start-Sleep -Seconds 1 }
+    }
+    $status = "$($publisher.Status)"
+    $problem = "check Bluetooth in Windows, status $status, retrying"
+    if ($last -ne $problem) { Say $problem; $last = $problem }
+    if ($status -notin 'Aborted', 'Stopped') { $publisher.Stop() }
+    Start-Sleep -Seconds $RetrySeconds
   }
-  if ("$($publisher.Status)" -ne 'Started') {
-    Say "Bluetooth did not start advertising, status $($publisher.Status)"
-    return
-  }
-  Say 'advertising'
-  while ($true) { Start-Sleep -Seconds 3600 }
 } catch {
   Say "Bluetooth advertising failed: $($_.Exception.Message)"
 }

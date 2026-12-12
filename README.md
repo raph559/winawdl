@@ -5,6 +5,7 @@
 [![checks](https://github.com/raph559/winawdl/actions/workflows/checks.yml/badge.svg)](https://github.com/raph559/winawdl/actions/workflows/checks.yml)
 [![release](https://img.shields.io/github/v/release/raph559/winawdl?include_prereleases&label=release)](https://github.com/raph559/winawdl/releases)
 [![license](https://img.shields.io/badge/license-MIT%2C%20with%20GPL%20parts-blue)](#licensing)
+[![Support on Ko-fi](https://img.shields.io/badge/Support%20on%20Ko--fi-343B45?logo=kofi&logoColor=FF5E5B)](https://ko-fi.com/raph559)
 
 Apple's AWDL radio protocol and AirDrop, receiving and sending, running
 natively on Windows, on the built-in Realtek RTL8852CE, with no USB adapter
@@ -203,8 +204,10 @@ prompt of its own.
   goes to `C:\ProgramData\winawdl\logs`. A radio started from a terminal is
   used as it is.
 - **Sending.** Devices show up while the window is open, which is also the
-  only time it advertises over Bluetooth. Drop files on the window and press
-  a device, or drop them on the device.
+  only time it advertises over Bluetooth. If the list stays empty, check
+  that Bluetooth is on in Windows. Turn it back on and winawdl will try
+  again on its own. Drop files on the window and press a device, or drop
+  them on the device.
 - **Receiving.** A device that wants to send is shown with what it offers,
   to accept or decline. Received files appear at the bottom of the window.
   While the window is not the one in front, the request shows as a card in

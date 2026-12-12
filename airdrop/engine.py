@@ -361,9 +361,12 @@ class Looking:
             logging.warning('cannot look for receivers: %s', error)
             self.events.say('looking', on=False, why=str(error))
             return
+
+        def beacon_changed(on, why):
+            self.events.say('looking', on=True, beacon=on, why=why)
+
         try:
-            with sender.Beacon() as beacon:
-                self.events.say('looking', on=True, beacon=beacon.on, why=beacon.said)
+            with sender.Beacon(changed=beacon_changed):
                 while not stop.is_set():
                     browser.poll()
                     self._reconcile(browser.instances.devices(PEER_SILENCE_SECONDS),

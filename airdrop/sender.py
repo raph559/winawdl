@@ -12,6 +12,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from typing import NamedTuple
@@ -102,11 +103,12 @@ class Beacon:
     on and announce AirDrop. Windows PowerShell sends it: it reaches the
     Bluetooth API with nothing installed."""
 
-    def __init__(self, script=BEACON_SCRIPT):
+    def __init__(self, script=BEACON_SCRIPT, changed=None):
         self.script = script
+        self.changed = changed
         self.process = None
-        self.on = False
-        self.said = ''  # why it is off
+        self._reader = None
+        self._closing = False
 
     def __enter__(self):
         shell = os.path.join(os.environ.get('SYSTEMROOT', r'C:\Windows'), 'System32',
@@ -119,22 +121,41 @@ class Beacon:
                  '-File', self.script],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True)
-            said = self.process.stdout.readline().strip()
+            self._reader = threading.Thread(target=self._listen, name='beacon', daemon=True)
+            self._reader.start()
         except OSError as error:
-            said = str(error)
-        self.on = said == BEACON_READY
-        self.said = '' if self.on else said or 'no answer'
-        if self.on:
+            self._report(str(error))
+        return self
+
+    def _listen(self):
+        # Bluetooth can come and go while the same window stays open. Never
+        # hold up mDNS or closing the window waiting for the next change.
+        last = None
+        for line in self.process.stdout:
+            if self._closing:
+                return
+            last = line.strip()
+            self._report(last)
+        if not self._closing and last in (None, BEACON_READY):
+            self._report('Bluetooth helper stopped')
+
+    def _report(self, said):
+        on = said == BEACON_READY
+        if on:
             logging.info('Bluetooth beacon on')
         else:
             logging.warning('no Bluetooth beacon (%s): a receiver shows up only while '
                             'its own share sheet is open', said or 'no answer')
-        return self
+        if self.changed:
+            self.changed(on, '' if on else said or 'no answer')
 
     def __exit__(self, *_):
         if self.process:
+            self._closing = True
             self.process.terminate()
             self.process.wait()
+            self._reader.join()
+            self.process.stdout.close()
 
 
 class Watch:

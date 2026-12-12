@@ -2,6 +2,7 @@
 """The engine against a sender, against another engine, and as the process a
 program drives, all over loopback. Needs OpenSSL, like the sender's tests."""
 import argparse
+import io
 import json
 import os
 import plistlib
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -62,6 +64,47 @@ class Heard:
     def kinds(self, event, key):
         with self._changed:
             return [said[key] for said in self.events if said['event'] == event]
+
+
+class LookingTest(unittest.TestCase):
+    def test_bluetooth_returns_without_reopening_the_window(self):
+        heard = Heard()
+        looking = engine.Looking(heard, None, None)
+        looking.link(1)
+        with (patch.object(mdns, 'Browser') as browser,
+              patch.object(subprocess, 'Popen') as helper):
+            browser.return_value.poll.side_effect = lambda: time.sleep(0.01)
+            browser.return_value.instances.devices.return_value = {}
+            # The helper stays open between changes, until the window closes.
+            closed = threading.Event()
+
+            def statuses():
+                yield 'Aborted, retrying\n'
+                yield 'advertising\n'
+                yield 'Stopped, retrying\n'
+                yield 'advertising\n'
+                closed.wait(WAIT_SECONDS)
+
+            helper.return_value.stdout = statuses()
+            helper.return_value.terminate.side_effect = closed.set
+            looking.look(True)
+            try:
+                for reason in ('Aborted, retrying', 'Stopped, retrying'):
+                    heard.wait('looking', on=True, beacon=False, why=reason)
+                    heard.wait('looking', on=True, beacon=True, why='')
+            finally:
+                looking.look(False)
+            self.assertEqual(heard.kinds('looking', 'on'), [True] * 4 + [False])
+            helper.assert_called_once()
+            browser.return_value.close.assert_called_once()
+
+    def test_lost_helper_clears_the_beacon(self):
+        heard = Heard()
+        with patch.object(subprocess, 'Popen') as helper:
+            helper.return_value.stdout = io.StringIO('advertising\n')
+            with sender.Beacon(changed=lambda on, why: heard.say('beacon', on=on, why=why)):
+                heard.wait('beacon', on=True)
+                heard.wait('beacon', on=False, why='Bluetooth helper stopped')
 
 
 class EngineTest(unittest.TestCase):

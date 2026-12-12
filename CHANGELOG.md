@@ -3,6 +3,14 @@
 What each tagged state of the project holds. The measurements behind the
 numbers are in [DESIGN-NOTES.md](DESIGN-NOTES.md).
 
+## 0.4.1, 2026-12-12
+
+- **Sending works again after Bluetooth comes back.** If Bluetooth was off
+  when the window opened, winawdl could still receive files but the list of
+  nearby devices could stay empty. It now retries the Bluetooth announcement
+  every five seconds while the window is open. This also covers Bluetooth
+  switching off and on while winawdl is running.
+
 ## 0.4.0, 2026-11-04
 
 - **Received files drag out of the window.** A file on the Received shelf
