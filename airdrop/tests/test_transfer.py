@@ -297,6 +297,28 @@ class BodyTest(unittest.TestCase):
         with self.assertRaises(transfer.RequestBodyError):
             transfer.read_small_body(io.BytesIO(b'abc'), {})
 
+    def test_a_body_that_ends_without_its_closing_chunk_is_kept(self):
+        # An iPhone that has sent the whole plist may close the connection
+        # instead of writing the closing zero chunk; refusing that made the
+        # phone show the transfer as refused.
+        wire = io.BytesIO(b'5\r\nhello\r\n6\r\n world\r\n')
+        body = transfer.read_small_body(wire, {'Transfer-Encoding': 'chunked'})
+        self.assertEqual(body, b'hello world')
+
+    def test_a_body_closed_right_after_the_closing_chunk_is_kept(self):
+        wire = io.BytesIO(b'5\r\nhello\r\n0\r\n')
+        body = transfer.read_small_body(wire, {'Transfer-Encoding': 'chunked'})
+        self.assertEqual(body, b'hello')
+
+    def test_chunk_data_may_end_with_a_lone_lf(self):
+        wire = io.BytesIO(b'5\r\nhello\n0\r\n\r\n')
+        body = transfer.read_small_body(wire, {'Transfer-Encoding': 'chunked'})
+        self.assertEqual(body, b'hello')
+
+    def test_an_empty_chunked_body_is_still_refused(self):
+        with self.assertRaises(transfer.RequestBodyError):
+            transfer.read_small_body(io.BytesIO(b''), {'Transfer-Encoding': 'chunked'})
+
 
 if __name__ == '__main__':
     unittest.main()
